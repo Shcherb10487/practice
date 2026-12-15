@@ -1,0 +1,273 @@
+#include <thread>
+#include <iostream>
+#include <string>
+#include <WinSock2.h>
+#include <WS2tcpip.h>
+#include <chrono>
+#include <mutex>
+#include <vector>
+#include <future>
+#pragma comment(lib, "WS2_32.Lib")
+WSADATA ws_data;
+
+int port = 49500;
+
+
+struct UdpSocket {
+	SOCKET broadcast_socket;
+	SOCKET server_socket;
+	SOCKET connected_client_socket;
+
+	UdpSocket() {
+		if (!WSAStartup(MAKEWORD(2, 2), &ws_data)) std::cout << "!Готово\n";
+		else {
+			std::cout << "ОШИБКА\t" << WSAGetLastError() << std::endl;
+			system("pause");
+		}
+
+		if (broadcast_socket != INVALID_SOCKET) closesocket(broadcast_socket);
+		broadcast_socket = socket(AF_INET, SOCK_DGRAM, 0);
+		if (broadcast_socket == INVALID_SOCKET) {
+			std::cout << "Ошибка\t" << WSAGetLastError() << std::endl;
+			closesocket(broadcast_socket);
+			WSACleanup();
+			system("pause");
+		}
+
+		if (server_socket != INVALID_SOCKET) closesocket(server_socket);
+		server_socket = socket(AF_INET, SOCK_DGRAM, 0);
+		if (server_socket == INVALID_SOCKET) {
+			std::cout << "Ошибка\t" << WSAGetLastError() << std::endl;
+			closesocket(server_socket);
+			WSACleanup();
+			system("pause");
+		}
+
+
+	}
+	~UdpSocket() {
+		closesocket(broadcast_socket);
+		closesocket(server_socket);
+		closesocket(connected_client_socket);
+	}
+
+
+	int UdpBroadcaster(User current_user) {
+		std::string ip = "255.255.255.255";
+
+		sockaddr_in server_info;
+		SecureZeroMemory(&server_info, sizeof(server_info));
+		server_info.sin_family = AF_INET;
+		inet_pton(AF_INET, ip.c_str(), &server_info.sin_addr); // преобразует в двоичную форму
+		server_info.sin_port = htons(port);
+
+		SO_REUSEADDR;
+
+		if (connect(broadcast_socket, (sockaddr*)&server_info, sizeof(server_info))) {
+			std::cout << "ОШИБКА broadcast подключения\t" << WSAGetLastError() << std::endl;
+			closesocket(broadcast_socket);
+			WSACleanup();
+			system("pause");
+			return 1;
+		}
+
+		const int message_buffer_size = 1024;
+		std::string message;
+		message = "ITTOP|1|HELLO|" + current_user.id + '|' + current_user.nickname + '|';
+		message.resize(message_buffer_size);
+		while (is_program_go) {
+			if (send(broadcast_socket, message.c_str(), message.size(), 0) == SOCKET_ERROR) {
+				std::cout << "OшибKA broadcast отправки\t" << WSAGetLastError() << std::endl;
+				closesocket(broadcast_socket);
+				WSACleanup();
+				system("pause");
+				return 1;
+			}
+			std::this_thread::sleep_for(std::chrono::seconds(3));
+		}
+		return 0;
+	}
+	int UdpListener() {
+
+		sockaddr_in server_socket_info;
+		SecureZeroMemory(&server_socket_info, sizeof(server_socket_info));
+		server_socket_info.sin_family = AF_INET;
+		server_socket_info.sin_port = htons(port);
+		server_socket_info.sin_addr.s_addr = htonl(INADDR_ANY);
+
+		//std::cout << "Привязка сокета по информации сервера...\t\t";
+		if (bind(server_socket, (sockaddr*)&server_socket_info, sizeof(server_socket_info)) != 0) {
+			std::cout << "ОШИБКА в UdpListener\t" << WSAGetLastError() << std::endl;
+			WSACleanup();
+			system("pause");
+			return 1;
+		}
+		if (listen(server_socket, SOMAXCONN) != 0) {
+			std::cout << "ОШИБКА в UdpListener\t" << WSAGetLastError() << std::endl;
+			WSACleanup();
+			system("pause");
+			return 1;
+		}
+
+		sockaddr_in client_socket_info;
+		ZeroMemory(&client_socket_info, sizeof(client_socket_info));
+		int size_of_client_socket_info = sizeof(client_socket_info);
+		while (is_program_go) {
+
+
+			connected_client_socket = accept(server_socket, (sockaddr*)&client_socket_info, &size_of_client_socket_info);
+			if (connected_client_socket == INVALID_SOCKET) {
+				std::cout << "ОШИБКА соединения с клиентом\t" << WSAGetLastError() << std::endl;
+				WSACleanup();
+				return 1;
+			}
+
+			std::string message;
+			const int buffer_size = 1024;
+			message.resize(buffer_size);
+			if (recv(connected_client_socket, message.data(), message.size(), 0) == SOCKET_ERROR) {
+				std::cout << "ОШИБКА получения сообщения\t" << WSAGetLastError() << std::endl;
+				WSACleanup();
+				system("pause");
+				return 1;
+			}
+
+			//recvfrom - чтобы достать ip
+
+			// еще надо достать ник и id;
+			User newuser;
+			newuser.last_seen = clock();
+			
+		}
+		closesocket(connected_client_socket);
+		closesocket(server_socket);
+		
+		return 0;
+	}
+};
+struct TcpClient {
+	void sendMessage(){
+
+	}
+};
+struct TcpServer {
+	void TcpListener() {
+
+	}
+};
+struct User {
+	int id;
+	std::string nickname;
+	std::string ip;
+	time_t last_seen;
+	User(int id, std::string nickname, std::string ip, time_t last_seen) :id(id), nickname(nickname), ip(ip), last_seen(last_seen) {}
+	User() { id = 0; nickname = ""; ip = ""; last_seen = 0; }
+};
+struct Message {
+	std::string signature;
+	int protocol;
+	std::string type;
+	int sender_id;
+	std::string nickname;
+	std::string payload;
+	Message() {
+		signature = "ITTOP";
+		protocol = 1;
+	}
+};
+
+bool is_program_go;
+std::vector<User> active_users;
+
+
+int main() {
+	WSADATA ws_data;
+	system("chcp 1251");
+	is_program_go = true;
+	int id = 3120;
+	std::string nickname = "user3120";
+
+	UdpSocket udpsocket;
+	TcpClient tcpclient;
+	TcpServer tcpserver;
+
+	int menu = -1;
+	do {
+		system("cls");
+		std::cout << "Мену:\n\n";
+		std::cout << "Ваш id:\t" << id << "\nВаш nickname:\t" << nickname << "\n\n";
+		std::cout << "1.\n";
+		std::cout << "2.\n";
+		std::cout << "3.\n";
+		std::cout << "4.\n";
+		std::cout << "5.\n";
+
+		std::cout << "6.Изменить id\n";
+		std::cout << "7.Изменить nickname\n";
+		std::cout << "0.Выход\n";
+
+		std::cin >> menu;
+		switch (menu) {
+		case 1: {
+
+			break;
+		}
+		case 2: {
+
+			break;
+		}
+		case 3: {
+
+			break;
+		}
+		case 4: {
+
+			break;
+		}
+		case 5: {
+
+			break;
+		}
+		case 6: {
+			system("cls");
+			std::cout << "Ваш id:\t" << id;
+			std::cout << "\nНовый id: ";
+			std::cin >> id;
+			break;
+		}
+		case 7: {
+			bool is_acceptable = true;
+			system("cls");
+			std::string temp_nickname;
+			do {
+			std::cout << "Ваш nickname:\t" << nickname;
+			std::cout << "\nНовый nickname: ";
+			std::cin >> temp_nickname;
+				for (char c : temp_nickname) {
+					if (c == '|') {
+						std::cout << "\nВ нике не может быть |\n";
+						is_acceptable = false;
+						break;
+					}
+				}
+			} while (!is_acceptable);
+			nickname = temp_nickname;
+			break;
+		}
+		case 0: {
+			udpsocket.~UdpSocket();
+			//tcpserver.~TcpServer();
+			//tcpclient.~TcpClient();
+
+			is_program_go = false;
+			//Возможно тут надо добавить время чтобы программа везде завершилась
+			WSACleanup();
+			return 0;
+		}
+		default: {
+			break;
+		}
+		}
+
+	} while (true);
+}
