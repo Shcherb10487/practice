@@ -38,7 +38,7 @@ const std::string signature = "ITTOP";
 const std::string protokol_Version = "1";
 int udp_port = deafaul_port;
 int tcp_port = deafaul_port;
-std::string broadcast_ip = "255.255.255.255";
+std::string broadcast_ip = "10.1.255.255";
 
 // ===================== ИДЕНТИЧНОСТЬ =====================
 struct Identity {
