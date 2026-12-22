@@ -32,7 +32,7 @@ struct Identity {
     std::string id_;
     std::string nick_;
 };
-Identity identity{ "200", "Riaff" };
+Identity identity{ "3120", "Artem" };
 
 Identity get_identity() {
     std::lock_guard<std::mutex> lock(identity_mutex);
