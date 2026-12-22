@@ -1,52 +1,38 @@
-
 #include <thread>
 #include <iostream>
 #include <string>
+#include <atomic>
 #include <WinSock2.h>
 #include <WS2tcpip.h>
-#include <Windows.h>
-#include <chrono>
 #include <mutex>
 #include <vector>
-#include <atomic>
-#include <stdexcept>
 
 #pragma comment(lib, "WS2_32.Lib")
 
 // ===================== КОНСТАНТЫ =====================
-const int deafaul_port = 49500;
-const int broadcast_interval_cek = 3;
-const int broadcast_sleep_MS = 100;
-const int broadcast_intevation = broadcast_interval_cek * 1000 / broadcast_sleep_MS;
-
-const int user_timeout_cek = 10;
-const int tcp_timeout_MS = 2000;
-const int timeout_sec = 1;
-
+const int default_port = 49500;
+const int broadcast_interval_sec = 3;
+const int user_timeout_sec = 10;
+const int tcp_timeout_ms = 2000;
+const int select_timeout_sec = 1;
 const int udp_buf_size = 2048;
-const int tcp_buf_size = 512;
-const int max_tcp_line_size = 4096;
-const int cin_ignore_size = 10000;
+const size_t max_tcp_line_size = 4096;
+const std::string signature = "ITTOP";
+const std::string protocol_version = "1";
 
 // ===================== ГЛОБАЛЬНЫЕ =====================
 std::atomic<bool> is_program_go{ true };
-std::mutex users_mutex;
 std::mutex cout_mutex;
 std::mutex identity_mutex;
-
-const std::string signature = "ITTOP";
-const std::string protokol_Version = "1";
-int udp_port = deafaul_port;
-int tcp_port = deafaul_port;
-std::string broadcast_ip = "255.255.255.255";
+int app_port = default_port;
+std::string broadcast_ip = "255.255.255";
 
 // ===================== ИДЕНТИЧНОСТЬ =====================
 struct Identity {
     std::string id_;
     std::string nick_;
 };
-
-Identity identity{ "1205", "Ivan" };
+Identity identity{ "200", "Riaff" };
 
 Identity get_identity() {
     std::lock_guard<std::mutex> lock(identity_mutex);
@@ -59,50 +45,117 @@ void set_identity(const std::string& id, const std::string& nick) {
     if (!nick.empty()) identity.nick_ = nick;
 }
 
-// ===================== RAII ДЛЯ WSA =====================
+// ===================== ВЫВОД =====================
+void print(const std::string& s) {
+    std::lock_guard<std::mutex> lock(cout_mutex);
+    std::cout << s;
+}
+
+void safe_print(const std::string& s) {
+    print(s + "\n");
+}
+
+void clear_screen() {
+    std::lock_guard<std::mutex> lock(cout_mutex);
+    system("cls");
+}
+
+void pause_screen() {
+    print("Нажмите Enter...");
+    std::string str;
+    std::getline(std::cin, str);
+}
+
+// ===================== RAII =====================
 class WsaGuard {
     WSADATA ws_data_;
 public:
     WsaGuard() {
-        // ИСПРАВЛЕНО: throw вместо cout
         if (WSAStartup(MAKEWORD(2, 2), &ws_data_) != 0)
             throw std::runtime_error("WSAStartup failed");
     }
     ~WsaGuard() { WSACleanup(); }
-    WsaGuard(const WsaGuard&) = delete;
-    WsaGuard& operator=(const WsaGuard&) = delete;
 };
 
-// ===================== СТРУКТУРЫ =====================
+class Socket {
+    SOCKET s_;
+public:
+    Socket(SOCKET s) : s_(s) {}
+    ~Socket() { if (s_ != INVALID_SOCKET) closesocket(s_); }
+    SOCKET get() const { return s_; }
+    bool valid() const { return s_ != INVALID_SOCKET; }
+};
+
+// ===================== МЕНЕДЖЕР ПИРОВ =====================
 struct User {
     std::string id_;
     std::string nickname_;
     std::string ip_;
-    int tcp_port_;
-    time_t last_seen_;
-    User() : tcp_port_(deafaul_port), last_seen_(0) {}
-    User(std::string id, std::string nickname, std::string ip, int tcp_port, time_t last_seen)
-        : id_(id), nickname_(nickname), ip_(ip), tcp_port_(tcp_port), last_seen_(last_seen) {
+    time_t last_seen_ = 0;
+};
+
+class PeerManager {
+    std::vector<User> users_;
+    std::mutex mutex_;
+public:
+    bool update(const std::string& id, const std::string& nick, const std::string& ip) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& u : users_) {
+            if (u.id_ == id) {
+                u = User{ id, nick, ip, time(nullptr) };
+                return false;
+            }
+        }
+        users_.push_back(User{ id, nick, ip, time(nullptr) });
+        return true;
+    }
+
+    bool remove(const std::string& id) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (size_t i = 0; i < users_.size(); i++) {
+            if (users_.at(i).id_ == id) {
+                users_.erase(users_.begin() + i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool find(const std::string& id, User& out) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& u : users_) {
+            if (u.id_ == id) { out = u; return true; }
+        }
+        return false;
+    }
+
+    std::vector<User> snapshot() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return users_;
+    }
+
+    void remove_expired() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        time_t now = time(nullptr);
+        for (size_t i = 0; i < users_.size();) {
+            if (now - users_.at(i).last_seen_ > user_timeout_sec) users_.erase(users_.begin() + i);
+            else i++;
+        }
     }
 };
-std::vector<User> active_users;
 
 // ===================== УТИЛИТЫ =====================
-void safe_print(const std::string& s) {
-    std::lock_guard<std::mutex> lock(cout_mutex);
-    std::cout << s << std::endl;
+bool valid_field(const std::string& s) {
+    return !s.empty() && s.find_first_of("|\r\n") == std::string::npos;
 }
 
-bool valid_nick(const std::string& n) {
-    if (n.empty()) return false;
-    for (char c : n) if (c == '|' || c == '\n' || c == '\r') return false;
-    return true;
+std::string make_packet(const std::string& type, const std::string& payload = "") {
+    Identity me = get_identity();
+    return signature + "|" + protocol_version + "|" + type + "|" + me.id_ + "|" + me.nick_ + "|" + payload;
 }
 
 bool parse_packet(const std::string& raw, std::string& type, std::string& id, std::string& nick, std::string& payload) {
     std::vector<std::string> parts;
-    parts.reserve(6);
-
     size_t start = 0; size_t pos;
     while ((pos = raw.find('|', start)) != std::string::npos) {
         parts.push_back(raw.substr(start, pos - start));
@@ -110,239 +163,175 @@ bool parse_packet(const std::string& raw, std::string& type, std::string& id, st
     }
     parts.push_back(raw.substr(start));
 
-    if (parts.size() < 5) return false;
-    if (parts[0] != signature) return false;
-    if (parts[1] != protokol_Version) return false;
+    if (parts.size() != 6) return false;
+    if (parts[0] != signature || parts[1] != protocol_version) return false;
+
     type = parts[2];
     id = parts[3];
     nick = parts[4];
+    payload = parts[5];
 
-    payload.clear();
-    for (size_t i = 5; i < parts.size(); ++i) {
-        if (i > 5) payload += "|";
-        payload += parts[i];
+    return valid_field(id) && valid_field(nick);
+}
+
+bool read_line(SOCKET s, std::string& line) {
+    line.clear();
+    line.reserve(256);
+
+    char buffer[256];
+
+    while (true) {
+        int received = recv(s, buffer, sizeof(buffer), 0);
+
+        if (received <= 0) return false;
+
+        for (int i = 0; i < received; i++) {
+            char c = buffer[i];
+
+            if (c == '\n') return true;
+            if (c == '\r') continue;
+            if (line.size() >= max_tcp_line_size) return false;
+            line.push_back(c);
+        }
     }
+}
 
-    while (!payload.empty() && (payload.back() == '\n' || payload.back() == '\r' || payload.back() == '\0')) payload.pop_back();
+bool send_all(SOCKET s, const std::string& data) {
+    size_t sent = 0;
+    while (sent < data.size()) {
+        int r = send(s, data.c_str() + sent, data.size() - sent, 0);
+        if (r <= 0) return false;
+        sent += r;
+    }
     return true;
 }
 
-bool wait_for_data(SOCKET sock, int timeout_sec) {
+void set_timeouts(SOCKET s) {
+    DWORD ms = tcp_timeout_ms;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&ms, sizeof(ms));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (char*)&ms, sizeof(ms));
+}
+
+bool wait_for_data(SOCKET sock) {
     fd_set fds;
     FD_ZERO(&fds);
     FD_SET(sock, &fds);
-    timeval tv{ timeout_sec, 0 };
+    timeval tv{ select_timeout_sec, 0 };
     return select(0, &fds, nullptr, nullptr, &tv) > 0;
 }
 
 // ===================== UDP =====================
 class UdpSocket {
-public:
-    SOCKET broadcast_socket = INVALID_SOCKET;
-    SOCKET server_socket = INVALID_SOCKET;
-    bool ok = false;
+    Socket sender_;
+    Socket receiver_;
+    PeerManager& peers_;
 
-    UdpSocket() {
-        broadcast_socket = socket(AF_INET, SOCK_DGRAM, 0);
-        // ИСПРАВЛЕНО: throw вместо cout
-        if (broadcast_socket == INVALID_SOCKET)
-            throw std::runtime_error("socket broadcast failed");
-        int opt = 1;
-        setsockopt(broadcast_socket, SOL_SOCKET, SO_BROADCAST, (char*)&opt, sizeof(opt));
-
-        server_socket = socket(AF_INET, SOCK_DGRAM, 0);
-        // ИСПРАВЛЕНО: throw вместо cout
-        if (server_socket == INVALID_SOCKET)
-            throw std::runtime_error("socket server failed");
-        setsockopt(server_socket, SOL_SOCKET, SO_REUSEADDR, (char*)&opt, sizeof(opt));
-
-        sockaddr_in server_info;
-        SecureZeroMemory(&server_info, sizeof(server_info));
-        server_info.sin_family = AF_INET;
-        server_info.sin_port = htons(udp_port);
-        server_info.sin_addr.s_addr = htonl(INADDR_ANY);
-
-        // ИСПРАВЛЕНО: throw вместо cout
-        if (bind(server_socket, (sockaddr*)&server_info, sizeof(server_info)) != 0)
-            throw std::runtime_error("bind UDP failed");
-        ok = true;
+    void send_broadcast(const std::string& type) {
+        sockaddr_in to;
+        SecureZeroMemory(&to, sizeof(to));
+        to.sin_family = AF_INET;
+        to.sin_port = htons(app_port);
+        inet_pton(AF_INET, broadcast_ip.c_str(), &to.sin_addr);
+        std::string message = make_packet(type);
+        sendto(sender_.get(), message.c_str(), (int)message.size(), 0, (sockaddr*)&to, sizeof(to));
     }
 
-    ~UdpSocket() {
-        if (broadcast_socket != INVALID_SOCKET) closesocket(broadcast_socket);
-        if (server_socket != INVALID_SOCKET) closesocket(server_socket);
+public:
+    UdpSocket(PeerManager& peers) : sender_(socket(AF_INET, SOCK_DGRAM, 0)), receiver_(socket(AF_INET, SOCK_DGRAM, 0)), peers_(peers) {
+        if (!sender_.valid() || !receiver_.valid()) throw std::runtime_error("socket UDP failed");
+
+        int opt = 1;
+        setsockopt(sender_.get(), SOL_SOCKET, SO_BROADCAST, (char*)&opt, sizeof(opt));
+        setsockopt(receiver_.get(), SOL_SOCKET, SO_REUSEADDR, (char*)&opt, sizeof(opt));
+
+        sockaddr_in addr;
+        SecureZeroMemory(&addr, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(app_port);
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(receiver_.get(), (sockaddr*)&addr, sizeof(addr)) != 0)
+            throw std::runtime_error("bind UDP failed");
     }
 
     void UdpBroadcaster() {
-        sockaddr_in server_broadcast;
-        SecureZeroMemory(&server_broadcast, sizeof(server_broadcast));
-        server_broadcast.sin_family = AF_INET;
-        inet_pton(AF_INET, broadcast_ip.c_str(), &server_broadcast.sin_addr);
-        server_broadcast.sin_port = htons(udp_port);
-
         while (is_program_go) {
-            Identity me = get_identity();
-            std::string payload = (tcp_port != udp_port) ? std::to_string(tcp_port) : "";
-
-            std::string message;
-            message.reserve(128);
-            message = signature + "|" + protokol_Version + "|HELLO|" + me.id_ + "|" + me.nick_ + "|" + payload;
-
-            sendto(broadcast_socket, message.c_str(), (int)message.size(), 0,
-                (sockaddr*)&server_broadcast, sizeof(server_broadcast));
-
-            for (int i = 0; i < broadcast_intevation && is_program_go; ++i)
-                std::this_thread::sleep_for(std::chrono::milliseconds(broadcast_sleep_MS));
+            send_broadcast("HELLO");
+            std::this_thread::sleep_for(std::chrono::seconds(broadcast_interval_sec));
         }
     }
 
     void UdpListener() {
         char buf[udp_buf_size];
         while (is_program_go) {
-            if (!wait_for_data(server_socket, timeout_sec)) continue;
-
-            sockaddr_in peer_info;
-            SecureZeroMemory(&peer_info, sizeof(peer_info));
-            int peer_len = sizeof(peer_info);
-            int received = recvfrom(server_socket, buf, sizeof(buf) - 1, 0,
-                (sockaddr*)&peer_info, &peer_len);
-            if (received <= 0) continue;
-            buf[received] = '\0';
-
-            std::string type, id, nick, payload;
-            if (!parse_packet(std::string(buf, received), type, id, nick, payload)) continue;
-
-            Identity me = get_identity();
-            if (id == me.id_) continue;
-
-            char ip_str[INET_ADDRSTRLEN];
-            inet_ntop(AF_INET, &peer_info.sin_addr, ip_str, sizeof(ip_str));
-
-            if (type == "HELLO") {
-                int peer_tcp = udp_port;
-                if (!payload.empty()) {
-                    try { peer_tcp = std::stoi(payload); }
-                    catch (const std::exception&) {}
-                }
-                std::lock_guard<std::mutex> lock(users_mutex);
-                bool found = false;
-                for (auto& user : active_users) {
-                    if (user.id_ == id) {
-                        user.nickname_ = nick;
-                        user.ip_ = ip_str;
-                        user.tcp_port_ = peer_tcp;
-                        user.last_seen_ = time(nullptr);
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    active_users.emplace_back(id, nick, ip_str, peer_tcp, time(nullptr));
-                    safe_print("[UDP] Новый: " + id + " (" + nick + ") " + ip_str);
-                }
-            }
-            else if (type == "BYE") {
-                bool removed = false;
-                {
-                    std::lock_guard<std::mutex> lock(users_mutex);
-                    for (auto it = active_users.begin(); it != active_users.end(); ++it) {
-                        if (it->id_ == id) {
-                            active_users.erase(it);
-                            removed = true;
-                            break;
-                        }
-                    }
-                }
-                if (removed) {
-                    safe_print("[UDP] Пользователь вышел: " + id + " (" + nick + ") " + ip_str);
-                }
-            }
-        }
-    }
-
-    void send_bye() {
-        sockaddr_in send_bye_info;
-        SecureZeroMemory(&send_bye_info, sizeof(send_bye_info));
-        send_bye_info.sin_family = AF_INET;
-        inet_pton(AF_INET, broadcast_ip.c_str(), &send_bye_info.sin_addr);
-        send_bye_info.sin_port = htons(udp_port);
-        Identity me = get_identity();
-
-        std::string message;
-        message.reserve(64);
-        // ИСПРАВЛЕНО: добавлен '|' между версией и BYE, убраны лишние пробелы
-        message = signature + "|" + protokol_Version + "|BYE|" + me.id_ + "|" + me.nick_ + "|";
-
-        sendto(broadcast_socket, message.c_str(), (int)message.size(), 0,
-            (sockaddr*)&send_bye_info, sizeof(send_bye_info));
-    }
-};
-
-// ===================== TCP СЕРВЕР =====================
-class TcpServer {
-public:
-    SOCKET listen_socket = INVALID_SOCKET;
-    bool   ok = false;
-
-    TcpServer() {
-        listen_socket = socket(AF_INET, SOCK_STREAM, 0);
-        if (listen_socket == INVALID_SOCKET)
-            throw std::runtime_error("socket TCP failed");
-        int opt = 1;
-        setsockopt(listen_socket, SOL_SOCKET, SO_REUSEADDR, (char*)&opt, sizeof(opt));
-
-        sockaddr_in addr;
-        SecureZeroMemory(&addr, sizeof(addr));
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(tcp_port);
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
-
-        if (bind(listen_socket, (sockaddr*)&addr, sizeof(addr)) != 0)
-            throw std::runtime_error("bind TCP failed");
-        if (listen(listen_socket, SOMAXCONN) != 0)
-            throw std::runtime_error("listen TCP failed");
-        ok = true;
-    }
-
-    ~TcpServer() {
-        if (listen_socket != INVALID_SOCKET) closesocket(listen_socket);
-    }
-
-    void TcpListener() {
-        while (is_program_go) {
-            if (!wait_for_data(listen_socket, timeout_sec)) continue;
+            if (!wait_for_data(receiver_.get())) continue;
 
             sockaddr_in peer;
             SecureZeroMemory(&peer, sizeof(peer));
             int peer_len = sizeof(peer);
-            SOCKET client = accept(listen_socket, (sockaddr*)&peer, &peer_len);
-            if (client == INVALID_SOCKET) continue;
-
-            DWORD timeout_ms = tcp_timeout_MS;
-            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout_ms, sizeof(timeout_ms));
-
-            std::string line;
-            char c;
-            while (true) {
-                int r = recv(client, &c, 1, 0);
-                if (r <= 0) break;
-                if (c == '\n') break;
-                if (c != '\r') line.push_back(c);
-                if (line.size() > max_tcp_line_size) break;
-            }
+            int received = recvfrom(receiver_.get(), buf, sizeof(buf), 0, (sockaddr*)&peer, &peer_len);
+            if (received <= 0) continue;
 
             std::string type, id, nick, payload;
-            if (parse_packet(line, type, id, nick, payload) && type == "MSG") {
-                char ip_str[INET_ADDRSTRLEN];
-                inet_ntop(AF_INET, &peer.sin_addr, ip_str, sizeof(ip_str));
-                safe_print("[TCP] " + nick + " (" + id + ") @" + ip_str + ": " + payload);
+            if (!parse_packet(std::string(buf, received), type, id, nick, payload)) continue;
+            if (id == get_identity().id_) continue;
 
-                Identity me = get_identity();
-                std::string ack = signature + "|" + protokol_Version + "|ACK|" + me.id_ + "|" + me.nick_ + "|\n";
-                send(client, ack.c_str(), (int)ack.size(), 0);
+            char ip[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+
+            if (type == "HELLO") {
+                if (peers_.update(id, nick, ip))
+                    safe_print("[UDP] Новый: " + id + " (" + nick + ") " + ip);
             }
+            else if (type == "BYE") {
+                if (peers_.remove(id))
+                    safe_print("[UDP] Пользователь вышел: " + id + " (" + nick + ") " + ip);
+            }
+        }
+    }
 
-            closesocket(client);
+    void send_bye() { send_broadcast("BYE"); }
+};
+
+// ===================== TCP СЕРВЕР =====================
+class TcpServer {
+    Socket listen_;
+public:
+    TcpServer() : listen_(socket(AF_INET, SOCK_STREAM, 0)) {
+        if (!listen_.valid()) throw std::runtime_error("socket TCP failed");
+
+        int opt = 1;
+        setsockopt(listen_.get(), SOL_SOCKET, SO_REUSEADDR, (char*)&opt, sizeof(opt));
+
+        sockaddr_in addr;
+        SecureZeroMemory(&addr, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(app_port);
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(listen_.get(), (sockaddr*)&addr, sizeof(addr)) != 0)
+            throw std::runtime_error("bind TCP failed");
+        if (listen(listen_.get(), SOMAXCONN) != 0)
+            throw std::runtime_error("listen TCP failed");
+    }
+
+    void TcpListener() {
+        while (is_program_go) {
+            if (!wait_for_data(listen_.get())) continue;
+
+            sockaddr_in peer;
+            SecureZeroMemory(&peer, sizeof(peer));
+            int peer_len = sizeof(peer);
+            Socket client(accept(listen_.get(), (sockaddr*)&peer, &peer_len));
+            if (!client.valid()) continue;
+            set_timeouts(client.get());
+
+            std::string line, type, id, nick, payload;
+            if (!read_line(client.get(), line)) continue;
+            if (!parse_packet(line, type, id, nick, payload) || type != "MSG") continue;
+
+            char ip[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+            safe_print("[TCP] " + nick + " (" + id + ") @" + ip + ": " + payload);
+            send_all(client.get(), make_packet("ACK") + "\n");
         }
     }
 };
@@ -350,201 +339,150 @@ public:
 // ===================== TCP КЛИЕНТ =====================
 class TcpClient {
 public:
-    bool SendMessage(const std::string& ip, int port, const std::string& text) {
-        SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
-        if (s == INVALID_SOCKET) return false;
-
-        DWORD timeout_ms = tcp_timeout_MS;
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout_ms, sizeof(timeout_ms));
-        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (char*)&timeout_ms, sizeof(timeout_ms));
+    bool send_message(const std::string& ip, int port, const std::string& text) {
+        Socket s(socket(AF_INET, SOCK_STREAM, 0));
+        if (!s.valid()) return false;
+        set_timeouts(s.get());
 
         sockaddr_in addr;
         SecureZeroMemory(&addr, sizeof(addr));
         addr.sin_family = AF_INET;
         addr.sin_port = htons(port);
-        inet_pton(AF_INET, ip.c_str(), &addr.sin_addr);
+        if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) return false;
+        if (connect(s.get(), (sockaddr*)&addr, sizeof(addr)) != 0) return false;
+        if (!send_all(s.get(), make_packet("MSG", text) + "\n")) return false;
 
-        if (connect(s, (sockaddr*)&addr, sizeof(addr)) != 0) {
-            closesocket(s);
-            return false;
-        }
+        std::string line, type, id, nick, payload;
+        if (!read_line(s.get(), line)) return false;
+        if (!parse_packet(line, type, id, nick, payload) || type != "ACK") return false;
 
-        Identity me = get_identity();
-
-        std::string msg;
-        msg.reserve(256);
-        msg = signature + "|" + protokol_Version + "|MSG|" + me.id_ + "|" + me.nick_ + "|" + text + "\n";
-
-        send(s, msg.c_str(), (int)msg.size(), 0);
-
-        char buf[tcp_buf_size];
-        int r = recv(s, buf, sizeof(buf) - 1, 0);
-        if (r > 0) {
-            buf[r] = '\0';
-            std::string type, id, nick, payload;
-            if (parse_packet(std::string(buf), type, id, nick, payload) && type == "ACK") {
-                safe_print("[TCP] ACK от " + nick + " (" + id + ")");
-            }
-        }
-
-        closesocket(s);
+        safe_print("[TCP] ACK от " + nick + " (" + id + ")");
         return true;
     }
 };
 
 // ===================== ПОТОК ЧИСТКИ =====================
-void cleaner_thread() {
+void cleaner_thread(PeerManager& peers) {
     while (is_program_go) {
-        for (int i = 0; i < 10 && is_program_go; ++i)
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        if (!is_program_go) break;
-
-        time_t now = time(nullptr);
-        std::lock_guard<std::mutex> lock(users_mutex);
-        for (auto it = active_users.begin(); it != active_users.end();) {
-            if (now - it->last_seen_ > user_timeout_cek) it = active_users.erase(it);
-            else ++it;
-        }
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        peers.remove_expired();
     }
 }
 
 // ===================== MAIN =====================
 int main(int argc, char** argv) {
     system("chcp 1251");
-
     if (argc >= 2) broadcast_ip = argv[1];
     if (argc >= 3) set_identity(argv[2], "");
     if (argc >= 4) set_identity("", argv[3]);
     if (argc >= 5) {
-        try { udp_port = std::stoi(argv[4]); }
-        catch (...) { std::cout << "Некорректный UDP-порт\n"; return 1; }
-    }
-    if (argc >= 6) {
-        try { tcp_port = std::stoi(argv[5]); }
-        catch (...) { std::cout << "Некорректный TCP-порт\n"; return 1; }
-    }
-    else {
-        tcp_port = udp_port;
+        try { app_port = std::stoi(argv[4]); }
+        catch (const std::exception&) { print("Некорректный порт\n"); return 1; }
     }
 
-    if (!valid_nick(get_identity().nick_)) {
-        std::cout << "Некорректный nickname\n";
-        return 1;
-    }
+    if (!valid_field(identity.id_)) { print("Некорректный ID\n"); return 1; }
+    if (!valid_field(identity.nick_)) { print("Некорректный nickname\n"); return 1; }
 
     try {
         WsaGuard wsa;
-        UdpSocket  udp;
-        TcpServer  tcp_server;
-        TcpClient  tcp_client;
+        PeerManager peers;
+        UdpSocket udp(peers);
+        TcpServer tcp_server;
+        TcpClient tcp_client;
 
         std::thread th_broadcast(&UdpSocket::UdpBroadcaster, &udp);
         std::thread th_udp_listen(&UdpSocket::UdpListener, &udp);
         std::thread th_tcp_listen(&TcpServer::TcpListener, &tcp_server);
-        std::thread th_cleaner(cleaner_thread);
+        std::thread th_cleaner(cleaner_thread, std::ref(peers));
 
         int menu = -1;
         while (is_program_go) {
-            system("cls");
+            clear_screen();
             Identity me = get_identity();
-            std::cout << "=== Scherbakov Artem ===\n";
-            std::cout << "ID: " << me.id_ << "  Nick: " << me.nick_
-                << "  Broadcast: " << broadcast_ip
-                << "  UDP: " << udp_port << "  TCP: " << tcp_port << "\n\n";
-            std::cout << "1. Список онлайн\n";
-            std::cout << "2. Отправить сообщение (TCP)\n";
-            std::cout << "3. Изменить ID\n";
-            std::cout << "4. Изменить nickname\n";
-            std::cout << "0. Выход\n\nВыбор: ";
+            std::string screen = "=== Chat ===\nID: " + me.id_ + "  Nick: " + me.nick_ + "  Broadcast: " + broadcast_ip + "  Порт: " + std::to_string(app_port) + "\n";
 
-            if (!(std::cin >> menu)) {
-                std::cin.clear();
-                std::cin.ignore(cin_ignore_size, '\n');
+            screen += "1. Список онлайн\n"
+                "2. Отправить сообщение (TCP)\n"
+                "3. Изменить ID\n"
+                "4. Изменить nickname\n"
+                "0. Выход\n"
+                ">_: ";
+            print(screen);
+
+            std::string line;
+            if (!std::getline(std::cin, line)) {
+                is_program_go = false;
                 continue;
             }
-            std::cin.ignore(cin_ignore_size, '\n');
+
+            try { menu = std::stoi(line); }
+            catch (const std::exception&) { menu = -1; }
 
             switch (menu) {
             case 1: {
-                system("cls");
-                std::lock_guard<std::mutex> lock(users_mutex);
-                std::cout << "--- Пользователи (" << active_users.size() << ") ---\n";
-                for (const auto& u : active_users) {
-                    std::cout << "  " << u.id_ << " | " << u.nickname_ << " | "
-                        << u.ip_ << ":" << u.tcp_port_ << " | "
-                        << (time(nullptr) - u.last_seen_) << "с\n";
+                std::vector<User> list = peers.snapshot();
+                std::string out = "--- Пользователи (" + std::to_string(list.size()) + ") ---\n";
+                for (const auto& u : list) {
+                    out += "  " + u.id_ + " | " + u.nickname_ + " | " + u.ip_ + ":" + std::to_string(app_port) + " | " + std::to_string(time(nullptr) - u.last_seen_) + "с\n";
                 }
-                std::cout << "Enter для возврата...";
-                std::cin.get();
+                print(out);
+                pause_screen();
                 break;
             }
             case 2: {
-                system("cls");
-                std::string target_id;
-                std::cout << "ID получателя: ";
+                std::string target_id, text;
+                print("ID получателя: ");
                 std::getline(std::cin, target_id);
-
-                std::string text;
-                std::cout << "Текст: ";
+                print("Текст: ");
                 std::getline(std::cin, text);
 
-                std::string target_ip; int target_port = tcp_port;
-                {
-                    std::lock_guard<std::mutex> lock(users_mutex);
-                    for (const auto& u : active_users) {
-                        if (u.id_ == target_id) {
-                            target_ip = u.ip_;
-                            target_port = u.tcp_port_;
-                            break;
-                        }
-                    }
-                }
-                if (target_ip.empty()) {
-                    std::cout << "Не найден\n";
-                }
-                else {
-                    tcp_client.SendMessage(target_ip, target_port, text);
-                    std::cout << "Отправлено\n";
-                }
-                std::cout << "Enter...";
-                std::cin.get();
+                User target;
+                if (!peers.find(target_id, target))
+                    print("Не найден\n");
+                else if (tcp_client.send_message(target.ip_, app_port, text))
+                    print("Доставлено\n");
+                else
+                    print("Ошибка: доставка не подтверждена\n");
+                pause_screen();
                 break;
             }
             case 3: {
                 std::string new_id;
-                std::cout << "Новый ID: ";
+                print("Новый ID: ");
                 std::getline(std::cin, new_id);
-                if (!new_id.empty() && new_id.find('|') == std::string::npos)
-                    set_identity(new_id, "");
-                std::cout << "Enter...";
-                std::cin.get();
+                if (valid_field(new_id)) set_identity(new_id, "");
+                else print("Некорректный ID\n");
+                pause_screen();
                 break;
             }
             case 4: {
                 std::string new_nick;
-                std::cout << "Новый nickname: ";
+                print("Новый nickname: ");
                 std::getline(std::cin, new_nick);
-                if (valid_nick(new_nick)) set_identity("", new_nick);
-                std::cout << "Enter...";
-                std::cin.get();
+                if (valid_field(new_nick)) set_identity("", new_nick);
+                else print("Некорректный nickname\n");
+                pause_screen();
                 break;
             }
             case 0:
                 udp.send_bye();
                 is_program_go = false;
                 break;
+            default:
+                print("Неверный пункт меню\n");
+                pause_screen();
+                break;
             }
         }
 
-        if (th_broadcast.joinable()) th_broadcast.join();
-        if (th_udp_listen.joinable()) th_udp_listen.join();
-        if (th_tcp_listen.joinable()) th_tcp_listen.join();
-        if (th_cleaner.joinable())   th_cleaner.join();
+        th_broadcast.join();
+        th_udp_listen.join();
+        th_tcp_listen.join();
+        th_cleaner.join();
     }
     catch (const std::exception& e) {
-        std::cout << "ОШИБКА: " << e.what() << "\n";
+        print(std::string("ОШИБКА: ") + e.what() + "\n");
         return 1;
     }
-
     return 0;
 }
